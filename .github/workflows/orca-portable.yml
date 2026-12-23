@@ -1,0 +1,140 @@
+name: Orca Portable for Windows
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 'Tag estável opcional, por exemplo v1.4.321. Vazio processa as pendentes.'
+        type: string
+        required: false
+        default: ''
+permissions:
+  contents: read
+concurrency:
+  group: orca-windows-stable
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    if: github.repository == 'jeffersantoss/orca' && github.ref == 'refs/heads/portable-windows'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      count: ${{ steps.plan.outputs.count }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/portable
+      - name: Listar releases estáveis e resolver as tags
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release }}
+        run: node .github/portable/plan.mjs
+
+  windows:
+    needs: discover
+    if: needs.discover.outputs.count != '0'
+    name: Windows x64 · ${{ matrix.tag }}
+    runs-on: windows-2022
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
+    env:
+      ORCA_TAG: ${{ matrix.tag }}
+      ORCA_SHA: ${{ matrix.sha }}
+      ORCA_BACKGROUND_LAUNCH: '1'
+      ORCA_CI_MAIN_SOURCEMAPS: '0'
+    steps:
+      - name: Permitir caminhos longos nesta árvore Git
+        run: git config --global core.longpaths true
+      - name: Código da release oficial fixado pelo commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: stablyai/orca
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - name: Ferramentas do fork no commit do workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .build/portable-ci
+          sparse-checkout: .github/portable
+          persist-credentials: false
+      - name: Preparar ferramentas fora do pacote
+        shell: pwsh
+        run: |
+          $tools = Join-Path $env:RUNNER_TEMP 'orca-portable'
+          Copy-Item -Recurse .build/portable-ci/.github/portable $tools
+          "PORTABLE_TOOLS=$tools" >> $env:GITHUB_ENV
+      - uses: ./.github/actions/install-node-dependencies
+        id: deps
+        with:
+          native-runtime: node
+          persist-native-cache: 'false'
+          cache-dependency-path: |
+            pnpm-lock.yaml
+            mobile/pnpm-lock.yaml
+      - uses: ./.github/actions/prepare-windows-package-rust
+      - name: Preparar versão sem atualizador do Electron
+        run: node "$env:PORTABLE_TOOLS/prepare.mjs"
+      - name: Compilar componentes do desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd mobile && pnpm install --frozen-lockfile)
+          git diff --exit-code -- mobile/package.json mobile/pnpm-lock.yaml mobile/pnpm-workspace.yaml
+          pnpm run build:wsl-guest
+          pnpm run build:cli
+          pnpm run build:native
+          pnpm run build:electron-vite
+          pnpm run verify:built-skills-cli
+          pnpm run build:web-from-renderer
+          pnpm run build:mobile-web
+      - uses: ./.github/actions/prepare-native-runtime
+        with:
+          native-runtime: electron
+          node-version: ${{ steps.deps.outputs.node-version }}
+      - name: Empacotar sem instalador
+        env:
+          ORCA_REUSE_PREPARED_NATIVE_RUNTIME: '1'
+        run: pnpm exec electron-builder --config config/electron-builder.config.cjs --dir --x64 --publish never
+      - name: Validar módulos, arquivo ASAR e binário x64
+        run: node "$env:PORTABLE_TOOLS/verify.mjs"
+      - name: Testar terminal do Windows
+        run: pnpm run smoke:windows-pty-native-capability -- --exe=dist/win-unpacked/Orca.exe
+      - name: Testar CLI do aplicativo empacotado
+        run: node config/scripts/desktop-distribution/runtime-verification/smoke-packaged-cli.mjs --app-dir=dist/win-unpacked
+      - name: Criar e conferir ZIP
+        shell: pwsh
+        env:
+          ZIP_NAME: ${{ matrix.name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $file = Join-Path $env:RUNNER_TEMP $env:ZIP_NAME
+          Push-Location dist/win-unpacked
+          7z a -tzip -mx=5 -bso0 $file .
+          if ($LASTEXITCODE -ne 0) { throw 'Erro ao criar o ZIP' }
+          Pop-Location
+          7z t -bso0 $file
+          if ($LASTEXITCODE -ne 0) { throw 'ZIP inválido' }
+          $hash = (Get-FileHash -Algorithm SHA256 $file).Hash.ToLowerInvariant()
+          "### $env:ZIP_NAME" >> $env:GITHUB_STEP_SUMMARY
+          "Orca $env:ORCA_TAG · Windows x64 · build independente sem assinatura oficial" >> $env:GITHUB_STEP_SUMMARY
+          "Commit upstream $env:ORCA_SHA" >> $env:GITHUB_STEP_SUMMARY
+          "SHA-256 $hash" >> $env:GITHUB_STEP_SUMMARY
+      - name: Disponibilizar ZIP para download
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/${{ matrix.name }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 90
