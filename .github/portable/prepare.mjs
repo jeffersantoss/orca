@@ -36,19 +36,42 @@ export function prepare(tag, sha) {
       "  }) as unknown as ElectronAutoUpdater"
     ].join('\n'))
   change('config/build-plugins/bundled-main-dependencies.ts', "  'electron-updater',\n", '')
-  change(lifecycle + 'updater-setup.ts',
-    'this.getAutomaticUpdateMode = opts?.getAutomaticUpdateMode ?? null',
-    "this.getAutomaticUpdateMode = () => 'off'")
-  change(lifecycle + 'updater-menu-checks.ts',
-    "    if (options?.localBuild) {",
+  // stablyai/orca#82529 moved menu and remote updates into separate collaborators.
+  // Keep the legacy layout for manual rebuilds. Reject unknown or mixed layouts.
+  const layouts = [
+    {
+      menu: dir + 'checks/update-checks.ts',
+      remote: lifecycle + 'remote-server-updates.ts',
+      setting: 'settings.connect(opts ?? {})',
+      disabled: "settings.connect({ ...opts, getAutomaticUpdateMode: () => 'off', getAutomaticUpdates: () => false })",
+      send: 'status.send',
+      support: '  support(): RemoteServerUpdateSupport {',
+      mode: 'this.updater.settings.installMode'
+    },
+    {
+      menu: lifecycle + 'updater-menu-checks.ts',
+      remote: lifecycle + 'updater-remote-status.ts',
+      setting: 'this.getAutomaticUpdateMode = opts?.getAutomaticUpdateMode ?? null',
+      disabled: "this.getAutomaticUpdateMode = () => 'off'",
+      send: 'this.sendStatus',
+      support: '  protected getRemoteServerUpdateSupport(): RemoteServerUpdateSupport {',
+      mode: 'this.updateInstallMode'
+    }
+  ]
+  const matches = layouts.filter(l => existsSync(l.menu) || existsSync(l.remote))
+  assert.equal(matches.length, 1, 'Unknown or mixed Orca updater layout for ' + tag)
+  const layout = matches[0]
+  assert.ok(existsSync(layout.menu) && existsSync(layout.remote), 'Incomplete Orca updater layout for ' + tag)
+  change(lifecycle + 'updater-setup.ts', layout.setting, layout.disabled)
+  const localBuild = '    if (options?.localBuild) {'
+  change(layout.menu, localBuild,
     "    if (process.platform === 'win32') {\n" +
-    "      this.sendStatus({ state: 'error', userInitiated: true, retryable: false, message: '" + msg + "' })\n" +
-    "      return\n    }\n    if (options?.localBuild) {")
-  change(lifecycle + 'updater-remote-status.ts',
-    '  protected getRemoteServerUpdateSupport(): RemoteServerUpdateSupport {',
-    "  protected getRemoteServerUpdateSupport(): RemoteServerUpdateSupport {\n" +
+    "      " + layout.send + "({ state: 'error', userInitiated: true, retryable: false, message: '" + msg + "' })\n" +
+    "      return\n    }\n" + localBuild)
+  change(layout.remote, layout.support,
+    layout.support + "\n" +
     "    if (process.platform === 'win32') {\n" +
-    "      return { installMode: this.updateInstallMode, automatic: false, reason: 'updater-unavailable', manualOnly: true }\n    }")
+    "      return { installMode: " + layout.mode + ", automatic: false, reason: 'updater-unavailable', manualOnly: true }\n    }")
   const bridge = dir + 'windows-bridge-onehop/startup.ts'
   // A version bridge is specific to a previously installed NSIS package.
   if (existsSync(bridge)) {
